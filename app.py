@@ -6,6 +6,8 @@ import shutil
 import hashlib
 import hmac
 import secrets
+import socket
+import ipaddress
 import subprocess
 import json
 import threading
@@ -89,9 +91,18 @@ def _load_or_create_secret():
 
 SECRET_KEY = _load_or_create_secret()
 COOKIE_SECURE = os.environ.get('COOKIE_SECURE', '0') == '1'
+TRUST_PROXY = os.environ.get('TRUST_PROXY', '0') == '1'
 MAX_UPLOAD_MB = int(os.environ.get('MAX_UPLOAD_MB', '500'))
 ALLOWED_ORIGINS = {o.strip() for o in os.environ.get('ALLOWED_ORIGINS', '').split(',') if o.strip()}
 WIDGET_TOKEN_TTL_DAYS = int(os.environ.get('WIDGET_TOKEN_TTL_DAYS', '0'))
+
+def _asset_version():
+    try:
+        return str(int(os.path.getmtime(os.path.join('static', 'styles.css'))))
+    except Exception:
+        return '1'
+
+ASSET_VERSION = _asset_version()
 
 BASE_USER_DIR = os.path.join('static', 'users')
 os.makedirs('static', exist_ok=True)
@@ -466,6 +477,24 @@ def validate_youtube_url(url):
             'youtube.com', 'www.youtube.com', 'm.youtube.com',
             'youtu.be', 'music.youtube.com'
         }
+    except Exception:
+        return False
+
+def validate_webhook_url(url):
+    try:
+        p = urlparse(url)
+        if p.scheme not in ('http', 'https'):
+            return False
+        host = (p.hostname or '').strip()
+        if not host:
+            return False
+        port = p.port or (443 if p.scheme == 'https' else 80)
+        for item in socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP):
+            ip = ipaddress.ip_address(item[4][0])
+            if (ip.is_private or ip.is_loopback or ip.is_link_local or
+                    ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+                return False
+        return True
     except Exception:
         return False
 
@@ -895,18 +924,20 @@ def _json_ok(data):
     return JSONResponse({'ok': True, 'data': data})
 
 def _get_ip(request: Request):
-    xff = request.headers.get('x-forwarded-for', '')
-    if xff:
-        return xff.split(',')[0].strip()
+    if TRUST_PROXY:
+        xff = request.headers.get('x-forwarded-for', '')
+        if xff:
+            return xff.split(',')[0].strip()
     return request.client.host if request.client else 'unknown'
 
 def _get_api_user(request: Request):
     auth = request.headers.get('authorization', '')
     if auth.startswith('Bearer '):
         return find_user_by_token(auth[7:].strip())
-    token = request.query_params.get('token') or request.query_params.get('access_token')
-    if token:
-        return find_user_by_token(token)
+    if request.method in ('GET', 'HEAD'):
+        token = request.query_params.get('token') or request.query_params.get('access_token')
+        if token:
+            return find_user_by_token(token)
     return None
 
 def first_or_404(query):
@@ -1011,8 +1042,11 @@ def _dispatch_webhooks(user_id, event, payload):
 
     def send(h):
         try:
+            if not validate_webhook_url(h.url):
+                log.warning(f'webhook {h.id} skipped: url is not allowed')
+                return
             sig = hmac.new(h.secret.encode(), body.encode(), hashlib.sha256).hexdigest()
-            requests.post(h.url, data=body, timeout=8,
+            requests.post(h.url, data=body, timeout=8, allow_redirects=False,
                           headers={'Content-Type': 'application/json',
                                    'X-MusicForge-Event': event,
                                    'X-MusicForge-Signature': sig})
@@ -1123,10 +1157,20 @@ def require_user(request: Request) -> User:
     return u
 
 def require_api_user(request: Request) -> User:
-    u = getattr(request.state, 'api_user', None)
+    u = getattr(request.state, 'api_user', None) or getattr(request.state, 'current_user', None)
     if not u:
-        raise HTTPException(status_code=401, detail='Bearer token required')
+        raise HTTPException(status_code=401, detail='Login required')
     return u
+
+def start_session(request: Request, user: User):
+    desktop_redirect = request.session.get('desktop_redirect')
+    desktop_state = request.session.get('desktop_state')
+    try:
+        request.session.clear()
+    except Exception:
+        pass
+    request.session['user_id'] = user.id
+    return desktop_redirect, desktop_state
 
 class DBTokenMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
@@ -1146,7 +1190,12 @@ class SessionCSRFMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         if path.startswith('/api/v1/'):
-            return await call_next(request)
+            has_token_auth = bool(request.headers.get('authorization'))
+            if not has_token_auth and request.method in ('GET', 'HEAD'):
+                has_token_auth = bool(request.query_params.get('token') or request.query_params.get('access_token'))
+            session_uid = request.session.get('user_id') if hasattr(request, 'session') else None
+            if has_token_auth or not session_uid:
+                return await call_next(request)
         if path.startswith('/api/widget/') and (path.endswith('/listen') or path.endswith('/stop')):
             return await call_next(request)
 
@@ -1212,10 +1261,28 @@ class HeadersMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         if request.url.path.startswith('/static/'):
             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        is_widget = request.url.path.startswith('/widget/')
         response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-        response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+        if not is_widget:
+            response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
         response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
-        response.headers.setdefault('Permissions-Policy', 'geolocation=(), microphone=(), camera=()')
+        response.headers.setdefault('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), display-capture=()')
+        if COOKIE_SECURE:
+            response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+        csp = (
+            "default-src 'self'; "
+            "base-uri 'self'; object-src 'none'; "
+            "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com https://unpkg.com; "
+            "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
+            "img-src 'self' data: blob: https:; "
+            "media-src 'self' blob:; "
+            "connect-src 'self' ws: wss:; "
+            "form-action 'self'; "
+            "frame-ancestors "
+        )
+        csp += "'self'" if not is_widget else '*'
+        response.headers.setdefault('Content-Security-Policy', csp)
         return response
 
 def generate_sitemap_sync():
@@ -1313,6 +1380,7 @@ def render(request: Request, name: str, **context):
                        lambda t: f'/static/users/{t.uploader.user_dir_id}/music/{t.track_dir_id}/{t.track_dir_id}.webm')
     context.setdefault('oauth_providers', list(OAUTH_PROVIDERS.keys()))
     context.setdefault('format_count', format_count)
+    context.setdefault('asset_version', ASSET_VERSION)
     return templates.TemplateResponse(request, name, context)
 
 @app.get('/health')
@@ -1566,9 +1634,7 @@ def login(request: Request, login: str = Form(None), password: str = Form(None))
     if request.method == 'POST':
         u = User.query.filter(or_(User.login == login, User.email == login)).first()
         if u and check_password_hash(u.password_hash, password or ''):
-            request.session['user_id'] = u.id
-            desktop_redirect = request.session.pop('desktop_redirect', None)
-            desktop_state = request.session.pop('desktop_state', None)
+            desktop_redirect, desktop_state = start_session(request, u)
             if desktop_redirect and re.match(r'^http://127\.0\.0\.1:\d+/callback$', desktop_redirect):
                 code = generate_desktop_code(u.id)
                 return RedirectResponse(f"{desktop_redirect}?code={code}&state={desktop_state}", status_code=302)
@@ -1604,9 +1670,7 @@ def register(request: Request, login: str = Form(None), email: str = Form(None),
         db.session.add(u)
         commit_with_retry()
         os.makedirs(get_user_dir(u), exist_ok=True)
-        request.session['user_id'] = u.id
-        desktop_redirect = request.session.pop('desktop_redirect', None)
-        desktop_state = request.session.pop('desktop_state', None)
+        desktop_redirect, desktop_state = start_session(request, u)
         if desktop_redirect and re.match(r'^http://127\.0\.0\.1:\d+/callback$', desktop_redirect):
             code = generate_desktop_code(u.id)
             return RedirectResponse(f"{desktop_redirect}?code={code}&state={desktop_state}", status_code=302)
@@ -2115,18 +2179,18 @@ def oauth_callback(request: Request, provider: str):
         name = (info.get('name') or info.get('given_name') or email.split('@')[0]).strip()
     else:
         pid = str(info.get('id') or '')
-        email = (info.get('email') or '').strip()
-        name = (info.get('name') or info.get('login') or email.split('@')[0]).strip()
-        if not email:
-            try:
-                r = requests.get(cfg['emails_url'], headers=auth, timeout=10)
-                r.raise_for_status()
-                for e in r.json():
-                    if e.get('primary') and e.get('verified'):
-                        email = e.get('email')
-                        break
-            except Exception:
-                pass
+        email = ''
+        name = (info.get('name') or info.get('login') or '').strip()
+        try:
+            r = requests.get(cfg['emails_url'], headers=auth, timeout=10)
+            r.raise_for_status()
+            verified = [e for e in r.json() if e.get('verified')]
+            primary = [e for e in verified if e.get('primary')]
+            email = ((primary or verified or [{}])[0].get('email') or '').strip()
+        except Exception:
+            email = ''
+        if not name:
+            name = email.split('@')[0] if email else ''
     if not pid:
         flash(request, 'OAuth: не удалось получить provider user id', 'danger')
         return RedirectResponse(str(request.app.url_path_for('login')), status_code=302)
@@ -2171,9 +2235,7 @@ def oauth_callback(request: Request, provider: str):
     if not u:
         flash(request, 'OAuth: пользователь не найден', 'danger')
         return RedirectResponse(str(request.app.url_path_for('login')), status_code=302)
-    request.session['user_id'] = u.id
-    desktop_redirect = request.session.pop('desktop_redirect', None)
-    desktop_state = request.session.pop('desktop_state', None)
+    desktop_redirect, desktop_state = start_session(request, u)
     if desktop_redirect and re.match(r'^http://127\.0\.0\.1:\d+/callback$', desktop_redirect):
         desktop_code = generate_desktop_code(u.id)
         return RedirectResponse(f"{desktop_redirect}?code={desktop_code}&state={desktop_state}", status_code=302)
@@ -2606,13 +2668,41 @@ def api_rate_track(request: Request, track_dir_id: str, user: User = Depends(req
         db.session.rollback()
         return JSONResponse({'error': 'Retry'}, status_code=503)
 
+_anon_listen_lock = threading.Lock()
+_anon_listen_seen = {}
+
+def anon_listen_allowed(ip, track_dir_id):
+    now = time.time()
+    key = (ip, track_dir_id)
+    with _anon_listen_lock:
+        if len(_anon_listen_seen) > 5000:
+            for k, ts in list(_anon_listen_seen.items()):
+                if now - ts > 60:
+                    _anon_listen_seen.pop(k, None)
+        last = _anon_listen_seen.get(key)
+        if last and now - last < 60:
+            return False
+        _anon_listen_seen[key] = now
+        return True
+
 @api_v1.post('/tracks/{track_dir_id}/listen')
 @rl('120/minute')
-def api_listen_v1(request: Request, track_dir_id: str, user: User = Depends(require_api_user)):
+def api_listen_v1(request: Request, track_dir_id: str):
     t = Track.query.filter_by(track_dir_id=track_dir_id).first()
     if not t:
         return _json_error('not_found', 'Track not found', 404)
+    user = getattr(request.state, 'current_user', None)
     now = utcnow()
+    if not user:
+        if not anon_listen_allowed(_get_ip(request), track_dir_id):
+            return _json_ok({'status': 'throttled'})
+        try:
+            t.play_count = (t.play_count or 0) + 1
+            commit_with_retry()
+            return _json_ok({'status': 'ok'})
+        except Exception:
+            db.session.rollback()
+            return _json_error('internal_error', 'Failed', 500)
     try:
         if ListenEvent.query.filter(ListenEvent.user_id == user.id, ListenEvent.track_id == t.id,
                                     ListenEvent.listened_at >= now - timedelta(seconds=60)).first():
@@ -2974,8 +3064,8 @@ def api_webhooks_list(request: Request, user: User = Depends(require_api_user)):
 def api_webhooks_create(request: Request, user: User = Depends(require_api_user), data: dict = Body(...)):
     url = (data.get('url') or '').strip()
     events = data.get('events') or 'listen,upload'
-    if not url.startswith(('http://', 'https://')):
-        return _json_error('bad_request', 'url must be http(s)')
+    if not validate_webhook_url(url):
+        return _json_error('bad_request', 'url must be a public http(s) address')
     secret = secrets.token_hex(32)
     w = Webhook(user_id=user.id, url=url, secret=secret,
                 event_types=','.join(events) if isinstance(events, list) else events)
@@ -3979,4 +4069,5 @@ if __name__ == '__main__':
     host = os.environ.get('HOST', '0.0.0.0')
     port = int(os.environ.get('PORT', '5000'))
     log.info(f'MusicForge на http://{host}:{port}')
-    uvicorn.run(app, host=host, port=port, proxy_headers=True, forwarded_allow_ips='*')
+    forwarded_ips = os.environ.get('FORWARDED_ALLOW_IPS', '127.0.0.1')
+    uvicorn.run(app, host=host, port=port, proxy_headers=True, forwarded_allow_ips=forwarded_ips)
